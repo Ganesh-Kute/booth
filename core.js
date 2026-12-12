@@ -1,5 +1,5 @@
 // booth core: pure functions, no browser APIs. The page and the node tests both import this file.
-export const APP_VERSION = "1.0.1";
+export const APP_VERSION = "1.1.0";
 
 // ------------------------------------------------------------------ small helpers
 export const db = (x) => 20 * Math.log10(x + 1e-12);
@@ -217,8 +217,232 @@ export function bleedReport(rec, beatLater, sr, preS = 0.1, spanS = 0.4) {
   const g = c[best] / eb;
   return { bleedDb: 10 * Math.log10((g * g * eb) / er), residualMs: (best / srd - preS) * 1000 };
 }
+// ------------------------------------------------------------------ bars: the beat's tempo and where each bar starts
+// Onset strength (how suddenly it gets louder) every hopS seconds, in a low band (kick, bass) and a high band (snare, hats).
+export const ONSET_HOP_S = 0.005;
+export const GRID_VERSION = 3;                      // bump when detection changes: saved automatic grids get found again
+export function onsetBands(x, sr, hopS = ONSET_HOP_S) {
+  const hop = Math.max(1, Math.round(hopS * sr)), n = Math.floor(x.length / hop);
+  const a1 = 1 - Math.exp((-2 * Math.PI * 150) / sr), a2 = 1 - Math.exp((-2 * Math.PI * 1500) / sr);
+  const eL = new Float64Array(n), eH = new Float64Array(n);
+  let l1 = 0, l2 = 0, h1 = 0, mL = 0, mH = 0;
+  for (let k = 0, i = 0; k < n; k++) {
+    let sl = 0, sh = 0;
+    for (const end = i + hop; i < end; i++) {
+      const v = x[i];
+      l1 += a1 * (v - l1); l2 += a1 * (l1 - l2);                // low pass, 2 poles at 150 Hz
+      h1 += a2 * (v - h1); const h = v - h1;                      // high pass at 1.5 kHz
+      sl += l2 * l2; sh += h * h;
+    }
+    eL[k] = sl / hop; eH[k] = sh / hop; if (eL[k] > mL) mL = eL[k]; if (eH[k] > mH) mH = eH[k];
+  }
+  const flux = (e, mx) => {
+    const f = new Float64Array(n), floor = mx * 1e-5 + 1e-24; let p1 = Math.log(floor), p2 = p1;
+    for (let k = 0; k < n; k++) { const c = Math.log(e[k] + floor); f[k] = Math.max(0, c - p2); p2 = p1; p1 = c; }
+    return f;
+  };
+  const lowRise = new Float64Array(n);                         // plain (not log) rise of low energy: a kick beats a snare
+  for (let k = 2; k < n; k++) lowRise[k] = Math.max(0, eL[k] - eL[k - 2]);
+  return { low: flux(eL, mL), high: flux(eH, mH), lowRise, fps: sr / hop };
+}
+const meanOf = (a) => { let s = 0; for (let i = 0; i < a.length; i++) s += a[i]; return a.length ? s / a.length : 0; };
+const median = (a) => { const s = [...a].sort((p, q) => p - q); return s.length ? s[s.length >> 1] : 0; };
+function peakNear(o, c, w) {                       // highest point of o within c +- w, refined between frames
+  const a = Math.max(1, Math.round(c - w)), b = Math.min(o.length - 2, Math.round(c + w));
+  let best = -1, bv = -1;
+  for (let i = a; i <= b; i++) if (o[i] > bv) { bv = o[i]; best = i; }
+  if (best < 0) return null;
+  const y0 = o[best - 1], y1 = o[best], y2 = o[best + 1], d = y0 - 2 * y1 + y2;
+  return { at: best + (d < 0 ? (0.5 * (y0 - y2)) / d : 0), v: bv };
+}
+// The fastest steady pulse in the high band (hi-hats), in frames, if there is a clear one shorter than maxLag.
+function fastPulse(high, fps, maxLag) {
+  const m = meanOf(high), z = Float64Array.from(high, (v) => v - m), ac = xcorr(z, z), lo = Math.round(0.06 * fps), hi = Math.floor(maxLag);
+  if (hi <= lo + 2 || ac[0] <= 0) return null;
+  let mx = 0; for (let L = lo; L <= hi; L++) mx = Math.max(mx, ac[L]);
+  if (mx < 0.3 * ac[0]) return null;
+  for (let L = lo + 1; L < hi; L++) if (ac[L] >= ac[L - 1] && ac[L] >= ac[L + 1] && ac[L] >= 0.6 * mx) return L;
+  return null;
+}
+export function makeGrid({ bpm, bar1, beatsPerBar = 4, ...rest }) {
+  const beatSec = 60 / bpm, barSec = beatSec * beatsPerBar;
+  const b = (((bar1 + 0.1 * barSec) % barSec) + barSec) % barSec - 0.1 * barSec;   // bar 1 = the first bar line after -0.1 bar
+  return { ...rest, bpm, beatsPerBar, beatSec, barSec, bar1: b };
+}
+export const barStart = (g, bar) => g.bar1 + (bar - 1) * g.barSec;
+export function barAt(g, t) {
+  const x = (t - g.bar1) / g.barSec, f = Math.floor(x), within = x - f;
+  return { bar: f + 1, beat: Math.floor(within * g.beatsPerBar + 1e-9) + 1, barFrac: within };
+}
+export const shiftBarLine = (g, beats) => makeGrid({ ...g, bar1: g.bar1 + beats * g.beatSec });
+export const lastBar = (g, seconds) => barAt(g, seconds - 1e-6).bar;
+
+// Tempo + bar lines from the beat audio. Optional bpm = keep that tempo and only find where the beats and bars are.
+// Returns a grid plus how well it fits: fit = share of beats with a drum hit on them, driftMs = how far the grid is from
+// the hits at the start vs the middle vs the end (a slightly wrong tempo shows up here as a growing number).
+export function detectGrid(x, sr, { bpm: fixedBpm = null, minBpm = 70, maxBpm = 160 } = {}) {
+  const { low, high, lowRise, fps } = onsetBands(x, sr), n = low.length;
+  const mL = meanOf(low), mH = meanOf(high);
+  if (n < fps * 4 || mL + mH <= 0) return { ok: false, reason: "The beat is too short or silent to find its bars." };
+  const o = new Float64Array(n), oPh = new Float64Array(n);
+  for (let k = 1; k < n - 1; k++) {
+    const l = (low[k - 1] + 2 * low[k] + low[k + 1]) / (4 * (mL || 1)), h = (high[k - 1] + 2 * high[k] + high[k + 1]) / (4 * (mH || 1));
+    o[k] = l + h; oPh[k] = 1.5 * l + h;
+  }
+  let P;                                               // beat period in frames
+  if (fixedBpm) P = (60 * fps) / fixedBpm;
+  else {
+    const mo = meanOf(o), z = Float64Array.from(o, (v) => v - mo), ac = xcorr(z, z);
+    const lo = Math.floor((60 * fps) / maxBpm), hi = Math.ceil((60 * fps) / minBpm);
+    const acAt = (L) => { const i = Math.floor(L), f = L - i; return i + 1 < ac.length ? ac[i] * (1 - f) + ac[i + 1] * f : 0; };
+    const score = (L) => {
+      const bpm = (60 * fps) / L, w = Math.exp(-0.5 * (Math.log2(bpm / 105) / 1.0) ** 2);   // gentle preference for ~105 BPM
+      return w * (acAt(L) + acAt(2 * L) + acAt(4 * L));         // a beat, 2 beats and a whole bar all repeat
+    };
+    let bestL = lo, bv = -Infinity;
+    for (let L = lo; L <= hi; L++) { const v = score(L); if (v > bv) { bv = v; bestL = L; } }
+    const y0 = score(bestL - 1), y1 = score(bestL), y2 = score(bestL + 1), d = y0 - 2 * y1 + y2;
+    P = bestL + (d < 0 ? (0.5 * (y0 - y2)) / d : 0);
+    // Half-speed check: more than ~4 hi-hats per beat means we counted 2 beats as one (trap at 70 instead of 140).
+    const hp = fastPulse(high, fps, 0.6 * P);
+    if (hp && P / hp > 4.5 && (60 * fps) / (P / 2) <= maxBpm) P /= 2;
+  }
+  // phase: the comb that lands on the most (kick-weighted) hits in the first 40 s
+  const span = Math.min(n, Math.round(40 * fps));
+  let phi = 0, pv = -1;
+  for (let f = 0; f < P; f++) {
+    let s = 0;
+    for (let t = f; t < span; t += P) { const i = Math.round(t); s += oPh[i] || 0; }
+    if (s > pv) { pv = s; phi = f; }
+  }
+  // Beats sit where the kicks are: if the half-way points carry clearly more kick than the comb's beats, we locked onto the "and"s.
+  const kickAt = (off) => { let s = 0; for (let t = phi + off; t < span - 4; t += P) { const p = peakNear(lowRise, t, 3); s += p ? p.v : 0; } return s; };
+  if (kickAt(P / 2) > 1.5 * kickAt(0)) phi = (phi + P / 2) % P;
+  // Fit a straight grid t = a + k * P to the hits, over a growing stretch (20 s, 40 s, 80 s, all): each fit sharpens the
+  // tempo enough to stay on the beat over the next, longer stretch. One stray hit can't drag the grid (no beat-to-beat chaining).
+  const top = [...o].sort((p, q) => p - q)[Math.floor(0.98 * n)] || 1e-9, thr = 0.2 * top;
+  const isHit = (pk) => { const i = Math.round(pk.at); return pk.v >= thr && Math.max(low[i], high[i], low[i - 1] || 0, high[i - 1] || 0) >= 0.7; };
+  let a = phi, use = [], found = [];
+  for (const spanS of [20, 40, 80, Infinity]) {
+    const end = Math.min(n - 3, spanS * fps), w = 0.1 * P;
+    found = [];
+    for (let k = Math.ceil((1 - w - a) / P); a + k * P <= end; k++) {        // a real hit = 3 dB louder within 10 ms
+      const pk = peakNear(oPh, a + k * P, w);
+      if (pk && isHit(pk)) found.push([k, pk.at]);
+    }
+    if (found.length < 8) return { ok: false, reason: "Couldn't hear a steady beat. Type the BPM if you know it." };
+    use = found;
+    for (let it = 0; it < 3; it++) {
+      if (fixedBpm) a = median(use.map(([k, f]) => f - k * P));
+      else {
+        let sk = 0, sf = 0, skk = 0, skf = 0; const m = use.length;
+        for (const [k, f] of use) { sk += k; sf += f; skk += k * k; skf += k * f; }
+        P = (m * skf - sk * sf) / (m * skk - sk * sk); a = (sf - P * sk) / m;
+      }
+      const res = found.map(([k, f]) => f - (a + k * P)), mad = median(res.map(Math.abs)) || 0.5;
+      use = found.filter((_, i) => Math.abs(res[i]) <= Math.max(3 * mad, 0.006 * fps));
+    }
+    if (end >= n - 3) break;
+  }
+  const hopS = 1 / fps, res = use.map(([k, f]) => (f - (a + k * P)) * hopS * 1000);
+  const third = Math.max(1, Math.floor(use.length / 3));
+  const meds = [res.slice(0, third), res.slice(third, 2 * third), res.slice(2 * third)].filter((r) => r.length).map(median);
+  const driftMs = Math.max(...meds) - Math.min(...meds);
+  // fit = hits on the grid / beats the grid has between the first and last drum hit of the whole beat (a wrong tempo loses hits)
+  let h0 = -1, h1 = -1;
+  for (let i = 1; i < n; i++) if (o[i] >= thr && Math.max(low[i], high[i]) >= 0.7) { if (h0 < 0) h0 = i; h1 = i; }
+  const fit = Math.min(1, use.length / (Math.floor((h1 - h0) / P) + 1));
+  // the same, per quarter of the music: a beat that slips off the grid partway shows up as one weak quarter
+  const qLen = (h1 - h0) / 4, fitQ = [0, 1, 2, 3].map((q) => {
+    const lo = h0 + q * qLen, hi = lo + qLen, got = use.filter(([, f]) => f >= lo - P / 2 && f < hi - P / 2).length;
+    return +Math.min(1, got / Math.max(1, qLen / P)).toFixed(3);
+  });
+  // which beat is "1": the one with the most kick, with a nudge toward where the music starts
+  const lowAt = [0, 0, 0, 0], cnt = [0, 0, 0, 0], mod4 = (k) => ((k % 4) + 4) % 4;
+  for (const [k, f] of use) { const p = peakNear(lowRise, f, 3); lowAt[mod4(k)] += p ? p.v : 0; cnt[mod4(k)]++; }
+  const lowMean = lowAt.map((s, i) => (cnt[i] ? s / cnt[i] : 0)), lmax = Math.max(...lowMean) || 1, mFirst = mod4(Math.round((h0 - a) / P));   // the beat nearest the very first hit of the file
+  let m = 0, sv = -1;
+  for (let i = 0; i < 4; i++) { const s = lowMean[i] / lmax + (i === mFirst ? 0.35 : 0); if (s > sv) { sv = s; m = i; } }
+  const beatSec = P * hopS, bias = 0.001;                // the onset measure peaks ~1 ms after the hit (measured on the test drums)
+  return {
+    ok: true,
+    grid: makeGrid({ bpm: 60 / beatSec, bar1: (a + m * P) * hopS - bias, source: fixedBpm ? "typed" : "detected", v: GRID_VERSION,
+      fit: +fit.toFixed(3), fitQ, quarterS: +(qLen * hopS).toFixed(2), musicStartS: +(h0 * hopS).toFixed(2), driftMs: +driftMs.toFixed(1), hits: use.length }),
+  };
+}
+export function gridVerdict(g) {
+  if (!g) return ["warn", "No bars yet."];
+  if (g.fit != null && g.fit < 0.5) return ["warn", "Not sure about these bars: the beat has few clear drum hits. Tap 'Hear the bars' and fix it, or type the BPM."];
+  if (g.driftMs != null && g.driftMs > 15) return ["warn", `The bars drift ${g.driftMs.toFixed(0)} ms from start to end: the BPM may be slightly off. Type it if you know it.`];
+  if (g.fitQ && g.fitQ.length === 4) {                 // one stretch of the song off the grid (a skip, an edit, a tempo change)
+    const top = Math.max(...g.fitQ), q = g.fitQ.indexOf(Math.min(...g.fitQ));
+    if (top > 0 && g.fitQ[q] < 0.4 * top) {
+      const mmss = (t) => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, "0")}`, a = (g.musicStartS || 0) + q * (g.quarterS || 0);
+      return ["warn", `Around ${mmss(a)}–${mmss(a + (g.quarterS || 0))} the drums don't sit on these bars. Tap 'Hear the bars' there before recording that part.`];
+    }
+  }
+  return ["ok", g.driftMs != null ? `On the drum hits from start to end (within ${Math.max(1, Math.round(g.driftMs))} ms).` : "Set by hand."];
+}
+
+// ------------------------------------------------------------------ lyrics
+// One line per bar (or per barsPerLine bars), starting at firstBar. "[Hook]" lines are labels, not bars. Empty line = a bar with no words.
+export function parseLyrics(text, { firstBar = 1, barsPerLine = 1 } = {}) {
+  const raw = String(text || "").replace(/\r\n?/g, "\n").split("\n").map((s) => s.trim());
+  while (raw.length && !raw[raw.length - 1]) raw.pop();
+  while (raw.length && !raw[0]) raw.shift();
+  const lines = []; let bar = firstBar, section = null;
+  for (const t of raw) {
+    if (/^\[[^\]]*\]$/.test(t)) { section = t.slice(1, -1).trim() || null; continue; }
+    lines.push({ bar, bars: barsPerLine, text: t, section }); bar += barsPerLine;
+  }
+  return lines;
+}
+// The line for a bar, and the next line that has words.
+export function lyricAt(lines, bar) {
+  let i = lines.findIndex((l) => l.bar <= bar && bar < l.bar + l.bars);
+  const after = i >= 0 ? i + 1 : lines.findIndex((l) => l.bar > bar);
+  let next = null;
+  if (after >= 0) for (let j = after; j < lines.length; j++) if (lines[j].text) { next = lines[j]; break; }
+  return { cur: i >= 0 ? lines[i] : null, next };
+}
+
+// ------------------------------------------------------------------ bar mode: count-in + bars, looped
+export function loopPlan(g, { fromBar, bars, countInBars = 1, sr, tailBars = 0.5 }) {
+  const beatF = g.beatSec * sr, clicks = [];
+  for (let c = 0; c < countInBars * g.beatsPerBar; c++) clicks.push({ frame: Math.round(c * beatF), accent: c % g.beatsPerBar === 0 });
+  const countInFrames = Math.round(countInBars * g.barSec * sr);
+  return {
+    fromBar, bars, countInBars, p0: barStart(g, fromBar - countInBars),
+    passFrames: Math.round((bars + countInBars) * g.barSec * sr), countInFrames,
+    tailFrames: Math.round(tailBars * g.barSec * sr), minFrames: countInFrames + Math.round(beatF), clicks,
+  };
+}
+// One continuous recording of a loop -> one slice per time round. Pass i's beat started at beatStartFrame + i * passFrames,
+// always from beat time p0, so sample j of every pass is beat time p0 + j / sr (exactly the take model above, per pass).
+export function splitPasses({ captureLength, recStartFrame, beatStartFrame, latencyFrames, sr, p0, passFrames, tailFrames, minFrames }) {
+  const out = [];
+  for (let i = 0; ; i++) {
+    const Fi = beatStartFrame + i * passFrames, ideal = Fi + latencyFrames - recStartFrame;
+    const avail = captureLength - ideal;                 // frames of this pass (from its count-in) that were recorded
+    if (avail < minFrames) break;
+    const { trim, beatStart } = beatStartFor({ p0, recStartFrame, beatStartFrame: Fi, latencyFrames, sr });
+    const frames = Math.min(captureLength - trim, passFrames + tailFrames - (trim - ideal));
+    out.push({ i, trim, frames, beatStart, complete: avail >= passFrames, gotFrames: Math.min(avail, passFrames) });
+  }
+  return out;
+}
+// Count-in clicks: short beeps, the first of each bar higher.
+export function clickSound(sr, clicks) {
+  const n = (clicks.length ? clicks[clicks.length - 1].frame : 0) + Math.round(0.06 * sr), x = new Float32Array(n);
+  for (const { frame, accent } of clicks) {
+    const f = accent ? 1760 : 1320, amp = accent ? 0.45 : 0.3;
+    for (let i = 0; i < 0.05 * sr && frame + i < n; i++) x[frame + i] += amp * Math.sin((2 * Math.PI * f * i) / sr) * Math.exp(-i / (0.012 * sr));
+  }
+  return x;
+}
+
 export const FLAG_NAMES = { noiseSuppression: "Noise removal", autoGainControl: "Auto volume", echoCancellation: "Echo cancel", voiceIsolation: "Voice isolation" };
-export function verdicts({ levels, bleed, latencyMethod, gapFrames, stopReason, settings }) {
+export function verdicts({ levels, bleed, latencyMethod, gapFrames, stopReason, settings, pass }) {
   const v = [];
   if (!levels || levels.seconds < 0.2) v.push(["bad", "Almost nothing was recorded."]);
   else if (levels.clipped > 0) v.push(["bad", `Too loud: it distorted (${levels.clipped} samples hit the top). Move the mic back a little.`]);
@@ -230,6 +454,7 @@ export function verdicts({ levels, bleed, latencyMethod, gapFrames, stopReason, 
   if (latencyMethod !== "calibrated") v.push(["warn", "Delay check not done: timing is a guess."]);
   if (gapFrames > 0) v.push(["bad", `${gapFrames} samples went missing while recording (filled with silence).`]);
   for (const [k, name] of Object.entries(FLAG_NAMES)) if (settings && settings[k] === true) v.push(["bad", `${name} was ON: the phone changed your voice.`]);
+  if (pass && !pass.complete) v.push(["warn", `Cut short: got ${pass.gotBars.toFixed(1)} of ${pass.bars} bars`]);
   if (stopReason) v.push(["warn", `Stopped early: ${stopReason}`]);
   return v;
 }

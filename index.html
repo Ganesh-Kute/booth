@@ -36,6 +36,22 @@
     <h2><span class="n">2</span>Beat</h2>
     <label class="file button">Choose your beat<input id="beat-file" type="file" accept="audio/*,.mp3,.wav,.m4a"></label>
     <p id="beat-info" class="info"></p>
+    <div id="grid-ui" hidden>
+      <p id="grid-info" class="info"></p>
+      <ul id="grid-checks" class="checks"></ul>
+      <div class="row">
+        <label class="field inline0">BPM <input id="bpm" type="number" step="0.01" min="40" max="240" inputmode="decimal"></label>
+        <button id="bpm-half" class="small" title="Half speed">½×</button>
+        <button id="bpm-double" class="small" title="Double speed">2×</button>
+      </div>
+      <div class="row">
+        <span class="dim">Bar line</span>
+        <button id="bar-earlier" class="small">−1 beat</button>
+        <button id="bar-later" class="small">+1 beat</button>
+        <button id="b-hear" class="small">▶ Hear the bars</button>
+      </div>
+      <p class="hint">"Hear the bars" plays 2 bars with a click on every beat; the high click should land on the "1" of the bar. If it doesn't, move the bar line.</p>
+    </div>
   </section>
 
   <section class="card" id="s-cal">
@@ -45,9 +61,37 @@
     <p id="cal-info" class="info"></p>
   </section>
 
+  <section class="card" id="s-lyrics">
+    <h2><span class="n">4</span>Lyrics</h2>
+    <p class="hint">One line per bar. A line in brackets like [Hook] is a label, not a bar. Leave a line empty for a bar with no words. Put / where you breathe.</p>
+    <textarea id="lyrics" rows="7" spellcheck="false" autocomplete="off" placeholder="[Hook]&#10;first line of the hook&#10;second line…"></textarea>
+    <div class="row">
+      <label class="field inline0">First line is bar <input id="lyr-first" type="number" min="1" value="1" inputmode="numeric"></label>
+      <label class="field inline0">Each line <select id="lyr-per"><option value="1">1 bar</option><option value="2">2 bars</option></select></label>
+    </div>
+    <p id="lyr-info" class="info"></p>
+  </section>
+
   <section class="card" id="s-rec">
-    <h2><span class="n">4</span>Record</h2>
-    <div class="row between"><span>Start at</span><output id="pos-out">0:00.0</output></div>
+    <h2><span class="n">5</span>Record</h2>
+    <div class="seg" role="group" aria-label="recording mode">
+      <button id="m-bars" class="on" aria-pressed="true">Bars</button><button id="m-free" aria-pressed="false">Free</button>
+    </div>
+    <div id="bars-ui">
+      <div class="row between">
+        <button id="bars-prev" class="small">◀ Back</button>
+        <output id="bars-out">Bars 1–2</output>
+        <button id="bars-next" class="small">Next ▶</button>
+      </div>
+      <div class="row">
+        <label class="field inline0">From bar <input id="bar-from" type="number" min="1" value="1" inputmode="numeric"></label>
+        <label class="field inline0">Length <select id="bar-count"><option value="1">1 bar</option><option value="2" selected>2 bars</option><option value="4">4 bars</option><option value="8">8 bars</option></select></label>
+        <label class="check"><input id="bar-loop" type="checkbox" checked> Loop</label>
+      </div>
+      <p class="hint">4 clicks count you in. With Loop on it goes round again until you stop, and every time round is saved as its own take.</p>
+    </div>
+    <div id="free-ui" hidden>
+    <div class="row between"><span>Start at <span id="pos-bar" class="dim"></span></span><output id="pos-out">0:00.0</output></div>
     <input id="pos" type="range" min="0" max="0" step="0.1" value="0" aria-label="start position in the beat">
     <div class="row">
       <button id="pos-back" class="small">−1 s</button>
@@ -55,6 +99,13 @@
       <label class="field inline">Lead-in
         <select id="preroll"><option value="0">0 s</option><option value="2">2 s</option><option value="4" selected>4 s</option><option value="8">8 s</option></select>
       </label>
+    </div>
+    </div>
+    <div id="prompter" hidden aria-live="off">
+      <div class="pr-top"><span id="pr-sec"></span><span id="pr-bar"></span></div>
+      <div id="pr-cur"></div>
+      <div id="pr-next"></div>
+      <div id="pr-beats"><i></i><i></i><i></i><i></i></div>
     </div>
     <input id="take-name" maxlength="40" placeholder="Name this take (hook, verse 1, clap test…)">
     <div class="recwrap">
@@ -66,7 +117,7 @@
   </section>
 
   <section class="card" id="s-takes">
-    <h2><span class="n">5</span>Takes</h2>
+    <h2><span class="n">6</span>Takes</h2>
     <ol id="takes"></ol>
     <p id="no-takes" class="hint">No takes yet.</p>
     <div class="row">

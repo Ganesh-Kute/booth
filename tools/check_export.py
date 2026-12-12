@@ -45,6 +45,18 @@ def main():
     print(f"  phone: {S.get('userAgent', '?')}")
     lat = S.get("latency") or {}
     print(f"  delay check: {lat.get('ms', '–')} ms ({lat.get('method', 'not done')}, clicks within {lat.get('spreadMs', '–')} ms)")
+    g = S.get("grid")
+    if g:
+        print(f"  bars: {g['bpm']:.2f} BPM, bar 1 at {g['bar1']:.3f} s ({g.get('source')}, fit {g.get('fit')}, drift {g.get('driftMs')} ms"
+              f"{', bar line moved by hand %+d beat(s)' % g['moved'] if g.get('moved') else ''})")
+    ly = S.get("lyrics")
+    if ly:
+        names = z.namelist()
+        if ly.get("file") not in names:
+            print(f"  lyrics: session.json lists {ly.get('file')} but it is NOT in the zip"); problems += 1
+        else:
+            lines = ly.get("lines") or []
+            print(f"  lyrics: {ly['file']}, {len(lines)} lines from bar {ly.get('firstBar')} ({ly.get('barsPerLine')} bar(s) per line)")
     beat = None
     if a.beat:
         raw = open(a.beat, "rb").read()
@@ -57,6 +69,10 @@ def main():
         problems += not ok
         clip = int(np.sum(np.abs(x) >= 0.99))
         print(f"\n[{t['name']}] {t['file']}: {len(x) / sr:.2f} s, {sr} Hz, {info.subtype}, {'matches session.json' if ok else 'DOES NOT MATCH session.json'}")
+        b = t.get("bars")
+        if b:
+            span = f"bar {b['from']}" if b["count"] == 1 else f"bars {b['from']}-{b['from'] + b['count'] - 1}"
+            print(f"  bar mode: {span}, time round {b['pass']}, {'complete' if b['complete'] else 'CUT SHORT'} (1 count-in bar first)")
         print(f"  starts at {t['beatStart']:.3f} s in the beat | loudest {db(np.abs(x).max()):.1f} dB | clipped samples {clip}")
         flags = {k: v for k, v in (t.get("settings") or {}).items() if v is not None}
         print(f"  phone processing: {flags or 'not reported'} | mic: {t.get('mic') or '?'}")
@@ -65,7 +81,10 @@ def main():
             b = resample_poly(beat, sr, bsr) if bsr != sr else beat
             i0 = int(round(t["beatStart"] * sr)); seg = np.zeros(len(x)); src = b[max(0, i0): i0 + len(x)]
             seg[max(0, -i0): max(0, -i0) + len(src)] = src
-            r8, srd = dec(x, sr); b8, _ = dec(seg, sr)
+            own = len(x)
+            if t.get("bars") and t.get("grid"):          # after its bars a loop round hears the NEXT round's count-in, not the beat going on
+                own = min(own, round((t["bars"]["count"] + t["bars"].get("countInBars", 1)) * 240 / t["grid"]["bpm"] * sr))
+            r8, srd = dec(x[:own], sr); b8, _ = dec(seg[:own], sr)
             off, lvl = lag_search(r8, b8, srd)
             if lvl > -20: print(f"  beat found in the mic at {lvl:.0f} dB: the take's timing is off by {off:+.1f} ms")
             else: print(f"  no beat in the mic ({lvl:.0f} dB), so timing can't be read from the take itself")
