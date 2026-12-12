@@ -1,5 +1,5 @@
 // booth core: pure functions, no browser APIs. The page and the node tests both import this file.
-export const APP_VERSION = "1.0.0";
+export const APP_VERSION = "1.0.1";
 
 // ------------------------------------------------------------------ small helpers
 export const db = (x) => 20 * Math.log10(x + 1e-12);

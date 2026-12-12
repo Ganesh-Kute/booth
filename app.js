@@ -311,6 +311,7 @@ function renderRecording() {
 })();
 
 // takes that were cut off by a crash / closed tab / dead battery: keep what was saved
+let recoveredNow = 0;
 async function recover() {
   const all = await store.listTakes();
   for (const m of all.filter((t) => !t.done)) {
@@ -321,7 +322,7 @@ async function recover() {
     const a = core.assemble(await store.takeChunks(m.id));
     if (!a.audio.length || m.FB == null) { await store.deleteTake(m.id); continue; }
     finalize(m, a.audio, a.startFrame, a.gapFrames, "the page closed while recording; kept what was saved");
-    await store.putTake(m);
+    await store.putTake(m); recoveredNow++;
   }
   return store.listTakes();
 }
@@ -475,7 +476,7 @@ window.addEventListener("beforeunload", (e) => { if (S.recording) { e.preventDef
     if (saved) await useBeat(saved.name, saved.bytes, false).catch(() => toast("Your saved beat couldn't be loaded. Pick it again."));
     S.takes = await recover();
     renderTakes(); renderCal();
-    if (S.takes.some((t) => /page closed/.test(t.stopReason || "") && Date.now() - t.created < 864e5)) toast("A take was cut off last time. What was saved is in your takes.", true, 12000);
+    if (recoveredNow) toast("A take was cut off last time. What was saved is in your takes.", true, 12000);
   } catch (e) { fail(new Error("This browser won't let the page save anything (private mode?). Recording works, but takes are lost if the page closes.")); }
   if ("serviceWorker" in navigator && !FAKE && location.protocol === "https:") navigator.serviceWorker.register("sw.js").catch(() => {});
 })();
